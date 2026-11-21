@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+import unittest.mock
 
 
 class _Logger:
@@ -356,3 +357,89 @@ class QQBotLocalImageUploadTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(client.calls[0][2]["url"], "https://api.example.test/x")
+
+
+def _tone_wav(seconds=0.2, rate=48000):
+    import io
+    import math
+    import struct
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        frames = b"".join(
+            struct.pack("<hh", v, v)
+            for v in (int(8000 * math.sin(i / 20)) for i in range(int(seconds * rate)))
+        )
+        w.writeframes(frames)
+    return buf.getvalue()
+
+
+class QQBotVoiceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._saved = {name: getattr(client_module, name) for name in ("_local_fetch_url", "_read_local")}
+        self._pilk = sys.modules.get("pilk")
+        self.encoded = {}
+
+        fake = types.ModuleType("pilk")
+
+        def encode(pcm_path, silk_path, pcm_rate=24000, tencent=True):
+            pcm = Path(pcm_path).read_bytes()
+            self.encoded.update(pcm_bytes=len(pcm), rate=pcm_rate, tencent=tencent)
+            Path(silk_path).write_bytes(b"\x02#!SILK_V3fake")
+            return 0
+
+        fake.encode = encode
+        sys.modules["pilk"] = fake
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            setattr(client_module, name, value)
+        if self._pilk is None:
+            sys.modules.pop("pilk", None)
+        else:
+            sys.modules["pilk"] = self._pilk
+
+    async def test_mp3_or_wav_voice_is_converted_to_silk_file_data(self):
+        import base64
+
+        client_module._local_fetch_url = lambda url: "http://127.0.0.1:8000/api/media/cache/song"
+        client_module._read_local = lambda url: _tone_wav()
+        client = RecordingClient()
+
+        await client.send_message({"kind": "group", "id": "group-1"}, [("voice", "https://api.example.test/api/media/cache/song")], "m")
+
+        upload = client.calls[0][2]
+        self.assertEqual(upload["file_type"], 3)
+        self.assertNotIn("url", upload)
+        self.assertEqual(base64.b64decode(upload["file_data"]), b"\x02#!SILK_V3fake")
+        # 0.2 秒、24kHz、单声道 16 位
+        self.assertEqual(self.encoded["rate"], 24000)
+        self.assertTrue(self.encoded["tencent"])
+        self.assertAlmostEqual(self.encoded["pcm_bytes"], 0.2 * 24000 * 2, delta=2000)
+
+    async def test_silk_voice_is_passed_through(self):
+        import base64
+
+        client_module._local_fetch_url = lambda url: None
+        client_module._read_local = lambda url: b"\x02#!SILK_V3already"
+        client = RecordingClient()
+
+        await client.send_message({"kind": "c2c", "id": "u1"}, [("voice", "https://example.com/v.silk")], "m")
+
+        self.assertEqual(base64.b64decode(client.calls[0][2]["file_data"]), b"\x02#!SILK_V3already")
+        self.assertEqual(self.encoded, {})
+
+    async def test_voice_falls_back_to_url_when_it_cannot_be_converted(self):
+        sys.modules.pop("pilk", None)
+        client_module._local_fetch_url = lambda url: None
+        client_module._read_local = lambda url: _tone_wav()
+        client = RecordingClient()
+
+        with unittest.mock.patch.dict(sys.modules, {"pilk": None}):
+            await client.send_message({"kind": "group", "id": "g"}, [("voice", "https://example.com/a.mp3")], "m")
+
+        self.assertEqual(client.calls[0][2], {"file_type": 3, "srv_send_msg": False, "url": "https://example.com/a.mp3"})

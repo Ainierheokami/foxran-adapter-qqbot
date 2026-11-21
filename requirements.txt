@@ -1,2 +1,4 @@
 websockets>=14
 cryptography
+# 语音转 silk（QQ 语音只收 silk）
+pilk>=0.2.4

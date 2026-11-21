@@ -153,6 +153,45 @@ def _needs_conversion(url: str) -> bool:
     return url.split("?", 1)[0].split("#", 1)[0].lower().endswith(_CONVERT_SUFFIXES)
 
 
+_SILK_RATE = 24000
+
+
+def _is_silk(content: bytes) -> bool:
+    # QQ 的 silk 开头多一个 0x02，标准 silk 直接是 #!SILK_V3
+    return content[:10].lstrip(b"\x02").startswith(b"#!SILK_V3")
+
+
+def _to_silk(content: bytes) -> bytes:
+    """QQ 语音只收 silk：任意音频解码成 24kHz 单声道 16 位 PCM，再编码成 QQ 用的 silk。"""
+    if _is_silk(content):
+        return content
+    import os
+    import tempfile
+
+    import av
+    import pilk
+
+    pcm = bytearray()
+    with av.open(BytesIO(content)) as container:
+        stream = next(s for s in container.streams if s.type == "audio")
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=_SILK_RATE)
+        for frame in container.decode(stream):
+            for out in resampler.resample(frame):
+                pcm.extend(out.to_ndarray().tobytes())
+        for out in resampler.resample(None):
+            pcm.extend(out.to_ndarray().tobytes())
+    if not pcm:
+        raise ValueError("音频里没有可解码的声音")
+    with tempfile.TemporaryDirectory() as tmp:
+        pcm_path = os.path.join(tmp, "voice.pcm")
+        silk_path = os.path.join(tmp, "voice.silk")
+        with open(pcm_path, "wb") as handle:
+            handle.write(pcm)
+        pilk.encode(pcm_path, silk_path, pcm_rate=_SILK_RATE, tencent=True)
+        with open(silk_path, "rb") as handle:
+            return handle.read()
+
+
 def _read_local(url: str) -> bytes:
     with urlopen(Request(url), timeout=15) as response:
         return response.read()
@@ -341,6 +380,14 @@ class QQBotClient:
                 return payload
             except Exception as exc:
                 logger.warning("QQ Bot 读取图片失败，改让 QQ 拉取地址：%s (%s)", url, exc)
+        if media_kind == "voice":
+            # QQ 只收 silk 语音：mp3 等先下载转码，内容直接传；转不了（缺 pilk 等）才交地址让 QQ 自己拉
+            try:
+                content = await asyncio.to_thread(_read_local, _local_fetch_url(url) or url)
+                payload["file_data"] = base64.b64encode(await asyncio.to_thread(_to_silk, content)).decode("ascii")
+                return payload
+            except Exception as exc:
+                logger.warning("QQ Bot 语音转 silk 失败，改让 QQ 拉取地址：%s (%s)", url, exc)
         payload["url"] = url
         return payload
 
