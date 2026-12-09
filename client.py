@@ -41,6 +41,12 @@ def _local_fetch_url(url: str) -> str | None:
         return None
     if not is_self_hosted_url(url):
         return None
+    try:  # 宿主 4.14.1 起：换过域名时旧地址的链接先换成现在的地址
+        from app.config.web_api_config import rebase_former_url
+
+        url = rebase_former_url(url)
+    except Exception:
+        pass
     public = get_public_base_url().rstrip("/")
     if public and url.startswith(public + "/"):
         return get_internal_base_url().rstrip("/") + url[len(public):]
