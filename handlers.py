@@ -150,13 +150,25 @@ class ReplyTails:
 
     def __init__(self) -> None:
         self._parts: dict[tuple[str, str, str], list[tuple[str, str]]] = {}
+        # 攒着的每一句属于哪个会话的哪条消息：发不出去时要逐句告诉宿主
+        self._sources: dict[tuple[str, str, str], list[tuple[Any, Optional[str]]]] = {}
         self._tasks: dict[tuple[str, str, str], asyncio.Task] = {}
 
     def pending(self, client: QQBotClient, target: dict[str, str], msg_id: str) -> bool:
         return (client.account_id, target["id"], msg_id) in self._parts
 
-    def add(self, client: QQBotClient, target: dict[str, str], msg_id: str, parts: list[tuple[str, str]]) -> None:
+    def add(
+        self,
+        client: QQBotClient,
+        target: dict[str, str],
+        msg_id: str,
+        parts: list[tuple[str, str]],
+        *,
+        session: Any = None,
+        message_id: Optional[str] = None,
+    ) -> None:
         key = (client.account_id, target["id"], msg_id)
+        self._sources.setdefault(key, []).append((session, message_id))
         held = self._parts.setdefault(key, [])
         if held:
             held.append(("text", "\n"))
@@ -169,13 +181,19 @@ class ReplyTails:
     async def _flush_later(self, key: tuple[str, str, str], client: QQBotClient, target: dict[str, str], msg_id: str) -> None:
         await asyncio.sleep(REPLY_TAIL_QUIET_SECONDS)
         parts = self._parts.pop(key, [])
+        sources = self._sources.pop(key, [])
         self._tasks.pop(key, None)
         if not parts:
             return
         try:
             platform_id = await client.send_message(target, parts, msg_id)
         except Exception as exc:
-            logger.error("QQ Bot 回复失败（合并发送的最后一条）: %s", exc)
+            logger.error("QQ Bot 回复失败（合并发送的最后一条，共 %d 句）: %s", len(sources), exc)
+            # deliver 早就返回了，宿主以为发出去了：逐句标成没发出去，她下一轮才知道对方没看到
+            for session, message_id in sources:
+                report = getattr(session, "mark_late_send_failed", None)
+                if report is not None:
+                    report(message_id, str(exc))
             return
         logger.info("QQ Bot 回复发送成功（最后一个名额，合并发送）：target=%s platform_message_id=%s", target.get("id"), platform_id)
 
@@ -322,7 +340,7 @@ class QQBotOutboundPort:
                 reply_tails.pending(client, target, msg_id) or client.replies_left(target, msg_id) == 1
             ):
                 logger.info("QQ Bot 这条消息只剩最后一个回复名额，攒着合并发送：target=%s content=%s", target.get("id"), message.text[:200])
-                reply_tails.add(client, target, msg_id, list(parts))
+                reply_tails.add(client, target, msg_id, list(parts), session=session, message_id=message_id)
                 return None
             logger.info("QQ Bot 正在发送回复：target=%s msg_id=%s content=%s", target.get("id"), msg_id or "（主动消息）", message.text[:200])
             platform_id = await client.send_message(target, parts, draft.msg_id if draft is not None else msg_id)
