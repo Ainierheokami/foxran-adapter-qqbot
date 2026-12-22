@@ -1,7 +1,9 @@
 """1.9.0：回复额度和窗口、群身份、群事件、@全体、撤回别人、专属工具、自动建议。"""
 
+import io
 import time
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 
@@ -287,3 +289,19 @@ def test_platform_tools_by_chat_and_role(use):
     assert "qq_group_manage" not in adapter.get_platform_tools(session())
     assert adapter.get_platform_tools(session("c2c", "U")) == ["qq_send_card", "qq_suggest_replies"]
     assert events.notice_data("GROUP_DEL_ROBOT", {"group_openid": "G"}, client, "BOT")["sub_type"] == "kick_me"
+
+
+@pytest.mark.parametrize("body, reason", [
+    ('{"message":"应用无接口访问权限","code":11253,"err_code":40012010}', "没有给这个机器人开通该接口"),
+    ('{"message":"机器人不是群管理员","code":11703,"err_code":40011030}', "要先是群管理员"),
+])
+@pytest.mark.asyncio
+async def test_real_refusals_have_readable_reasons(monkeypatch, body, reason):
+    """QQ 的真实响应同时带 code 和 err_code，取到的是 err_code。"""
+    def refuse(request, timeout):
+        raise HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(body.encode()))
+
+    monkeypatch.setattr("app.adapters.qqbot.client.urlopen", refuse)
+    with pytest.raises(QQBotAPIError) as caught:
+        await QQBotClient()._request_json("https://example.com/x", method="GET")
+    assert reason in caught.value.reason and "HTTP" not in caught.value.reason

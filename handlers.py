@@ -406,8 +406,8 @@ async def handle_event(
     account_part = "" if account_id == "default" else f"{account_id}:"
     session_id = f"qqbot:{account_part}{target['kind']}:{conversation_id if cfg.get('use_group_as_session', True) else user_id}"
     logger.info(
-        "QQ Bot 收到消息：account=%s type=%s target=%s user=%s mention=%s content=%s",
-        account_id, event_type, target["id"], user_id, is_mention, content[:200],
+        "QQ Bot 收到消息：account=%s type=%s target=%s user=%s role=%s mention=%s content=%s",
+        account_id, event_type, target["id"], user_id, user.get("member_role") or "-", is_mention, content[:200],
         extra={"session_id": session_id},
     )
     if target["kind"] == "group":
