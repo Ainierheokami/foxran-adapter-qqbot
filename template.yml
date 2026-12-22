@@ -17,6 +17,12 @@ markdown_enabled: true # 自动识别 Markdown 并用 msg_type 2 发送；被 QQ
 # 群里 @ 人的写法：auto 在开了 Markdown 时发 QQ 的 @ 标记（整条按 Markdown 发，才能渲染成 @），
 # 没开或被 QQ 拒绝时改发「@昵称」文字；text 总是发文字（Markdown 里的 @ 也不渲染时改成这个）
 group_mention: "auto"
+# 机器人账号的管理员（开放平台上管理这个机器人的 QQ 号）是群主或管理员的群：这些群里一条消息能回 50 条，
+# 其他群 5 条。平台不告诉我们是哪些群，要自己填群的 OpenID（会话 ID 里 group: 后面那段）；["*"] 表示全部群。
+owner_groups: []
+# 群事件（进群退群、入群申请、管理员和权限变更、接收范围变更）记进群聊天记录。
+# 会额外订阅 GROUP_MEMBER_EVENT (1<<24)；开放平台没授权时自动去掉这一项重连，不影响收消息。
+group_events: true
 # 私聊（C2C）回复边生成边显示，使用 QQ 流式消息；群聊没有流式接口，仍整条发送。需要 markdown_enabled。
 c2c_stream: true
 c2c_stream_interval_ms: 600 # 两次刷新的最小间隔（毫秒，最低 300）
@@ -44,6 +50,8 @@ reconnect_max_delay: 30.0
 #     shards: 1
 #     use_group_as_session: true
 #     markdown_enabled: true
+#     owner_groups: []
+#     group_events: true
 #     c2c_stream: true
 #     c2c_stream_interval_ms: 600
 #     c2c_stream_reveal: true

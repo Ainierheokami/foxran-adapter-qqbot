@@ -29,6 +29,10 @@ class _Client:
     def config(self):
         return self.cfg
 
+    def take_suggestions(self, openid, msg_id):
+        held, self.suggestions = getattr(self, "suggestions", None), None
+        return held
+
     async def reserve_c2c_sequence(self, openid, msg_id):
         return 7
 

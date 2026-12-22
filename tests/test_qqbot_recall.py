@@ -41,10 +41,16 @@ async def test_client_recalls_by_target_kind(monkeypatch, kind, path):
 
 
 @pytest.mark.asyncio
-async def test_port_recalls_own_messages_only(monkeypatch):
+async def test_port_recalls_only_own_messages_without_permission(monkeypatch):
     recalled = []
 
     class _Client:
+        async def bot_state(self, group):
+            return None
+
+        def permission(self, group, name):
+            return False
+
         async def recall_message(self, target, message_id):
             recalled.append((target["kind"], target["id"], message_id))
 
@@ -52,7 +58,7 @@ async def test_port_recalls_own_messages_only(monkeypatch):
     port = handlers.QQBotOutboundPort()
 
     await port.recall(_session(), CONVERSATION, "M1", own=True)
-    with pytest.raises(RecallRefused, match="只能撤回自己"):
+    with pytest.raises(RecallRefused, match="不是群管理员"):
         await port.recall(_session(), CONVERSATION, "M2", own=False)
 
     assert recalled == [("group", "group-openid", "M1")]

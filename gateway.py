@@ -14,6 +14,11 @@ from app.logger import setup_logger
 
 logger = setup_logger(__name__)
 
+# 群成员进退群、入群申请；需要在开放平台授权
+GROUP_MEMBER_EVENT = 1 << 24
+# 网关关闭码：intents 无效 / 没有权限
+_INTENT_CLOSE_CODES = {4013, 4014}
+
 
 class QQBotGateway:
     def __init__(self, account_id: str) -> None:
@@ -25,6 +30,23 @@ class QQBotGateway:
         self._seq: int | None = None
         self.state = "stopped"
         self.last_error = ""
+        # 开放平台没授权群成员事件时去掉它再连，直到重新启动网关
+        self._member_events_refused = False
+        self._identified_with_member_events = False
+
+    def _intents(self, cfg: dict[str, Any]) -> int:
+        intents = int(cfg.get("intents") or 0)
+        wanted = bool(cfg.get("group_events", True)) and not self._member_events_refused
+        self._identified_with_member_events = wanted and not intents & GROUP_MEMBER_EVENT
+        return intents | GROUP_MEMBER_EVENT if wanted else intents
+
+    def _refused(self, reason: str) -> None:
+        """鉴权被拒：先怀疑额外加的群成员事件没授权，去掉再试；会话也作废，下次重新鉴权。"""
+        self._session_id = None
+        self._seq = None
+        if self._identified_with_member_events:
+            self._member_events_refused = True
+            logger.warning("QQ Bot 网关拒绝了订阅（%s），去掉群成员事件后重连：account=%s", reason, self.account_id)
 
     async def start(self) -> None:
         cfg = qqbot_config.get_account(self.account_id)
@@ -63,6 +85,8 @@ class QQBotGateway:
             except asyncio.CancelledError:
                 return
             except Exception as exc:
+                if getattr(getattr(exc, "rcvd", None), "code", None) in _INTENT_CLOSE_CODES:
+                    self._refused(str(exc))
                 self.state = "retrying"
                 self.last_error = str(exc)
                 logger.warning("QQ Bot 网关连接已断开：account=%s error=%s；%.1f 秒后重试", self.account_id, exc, delay)
@@ -87,8 +111,9 @@ class QQBotGateway:
                 logger.info("QQ Bot 正在恢复 Gateway 会话：seq=%s", self._seq)
                 await ws.send(json.dumps({"op": 6, "d": {"token": token, "session_id": self._session_id, "seq": self._seq}}))
             else:
-                logger.info("QQ Bot 正在鉴权 Gateway：intents=%s", cfg["intents"])
-                await ws.send(json.dumps({"op": 2, "d": {"token": token, "intents": int(cfg["intents"]), "shard": [0, max(1, int(cfg.get("shards") or 1))], "properties": {"$os": "windows", "$browser": "foxran", "$device": "foxran"}}}))
+                intents = self._intents(cfg)
+                logger.info("QQ Bot 正在鉴权 Gateway：intents=%s", intents)
+                await ws.send(json.dumps({"op": 2, "d": {"token": token, "intents": intents, "shard": [0, max(1, int(cfg.get("shards") or 1))], "properties": {"$os": "windows", "$browser": "foxran", "$device": "foxran"}}}))
             heartbeat = asyncio.create_task(self._heartbeat(ws, interval))
             try:
                 async for raw in ws:
@@ -104,6 +129,14 @@ class QQBotGateway:
                         event_type = str(payload.get("t") or "")
                         logger.debug("QQ Bot Gateway 收到事件：type=%s id=%s seq=%s", event_type, payload.get("id"), self._seq)
                         await dispatch_event(event_type, payload.get("d") or {}, payload.get("id"), account_id=self.account_id, client=self.client)
+                    if payload.get("op") == 9:
+                        if self._session_id is None:
+                            self._refused("op 9")
+                        else:
+                            logger.info("QQ Bot Gateway 会话已失效，重新鉴权")
+                            self._session_id = None
+                            self._seq = None
+                        return
                     if payload.get("op") == 7:
                         logger.info("QQ Bot Gateway 要求重新连接")
                         return

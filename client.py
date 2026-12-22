@@ -9,6 +9,7 @@ import re
 import time
 from typing import Any
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from app.logger import setup_logger
@@ -18,7 +19,63 @@ logger = setup_logger(__name__)
 
 
 class QQBotAPIError(RuntimeError):
-    pass
+    """QQ 接口报错；``code`` 是 QQ 的错误码（取不到时为 0）。"""
+
+    def __init__(self, message: str, code: int = 0) -> None:
+        super().__init__(message)
+        self.code = int(code or 0)
+
+    @property
+    def reason(self) -> str:
+        """给人看的原因：认识的错误码用中文说明，不认识的用原文。"""
+        return ERROR_REASONS.get(self.code) or str(self)
+
+
+ERROR_REASONS = {
+    11253: "QQ 没有给这个机器人开通该接口（需向平台申请）",
+    40011028: "群或用户不存在（可能已解散、注销）",
+    40034105: "群里没有允许机器人主动发消息",
+    40034128: "这条消息的回复时间或次数已用完",
+    40054002: "机器人被禁言了",
+    40054003: "机器人不在这个群里",
+    40054004: "对方还不是机器人的好友",
+    40054013: "对方拒收机器人的消息",
+    40061001: "请求参数无效",
+    40062003: "没有权限：机器人要是群管理员，而且只能撤回普通成员的消息",
+    40064004: "消息发出超过 2 分钟，不能撤回了",
+    40064009: "消息已经被其他成员撤回了",
+    40064010: "这条消息已经被机器人撤回过了",
+    40103011: "机器人管理端没有打开“移除群成员”开关",
+    40103012: "群主没有给机器人打开“移除群成员”权限",
+    40184001: "对方还不是机器人的好友",
+    50065001: "QQ 暂时撤回失败，可以稍后再试",
+}
+
+
+def _error_code(value: Any) -> int:
+    """从响应里取 QQ 错误码：``err_code`` 比 ``code`` 具体。"""
+    if not isinstance(value, dict):
+        return 0
+    for key in ("err_code", "code"):
+        try:
+            if value.get(key):
+                return int(value[key])
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+# 用事件 ID（而不是消息 ID）做被动回复时的写法，见 reply_reference
+EVENT_PREFIX = "event:"
+
+
+def reply_reference(msg_id: str) -> dict[str, str]:
+    """请求体里说明在回复什么：消息、事件，或什么都不带（主动消息）。"""
+    if not msg_id:
+        return {}
+    if msg_id.startswith(EVENT_PREFIX):
+        return {"event_id": msg_id[len(EVENT_PREFIX):]}
+    return {"msg_id": msg_id}
 
 
 _MEDIA_FILE_TYPES = {"image": 1, "video": 2, "voice": 3}
@@ -206,8 +263,16 @@ _MARKDOWN_MARKERS = re.compile(
     r"\*\*[^*\n]+\*\*|__[^_\n]+__|`[^`\n]+`|\[[^\]\n]+\]\([^\s)]+\))"
 )
 _MAX_REPLY_SEQUENCE_KEYS = 4096
-# QQ 群聊 / 单聊：一条消息最多被动回复 5 条，第 6 条起报 40034128
-PASSIVE_REPLY_LIMIT = 5
+# 一条消息最多被动回复几条（超出报 40034128）：群聊 5 条，单聊 4 条；
+# 机器人账号的管理员是该群群主或管理员时群聊 50 条（配置 owner_groups）
+PASSIVE_REPLY_LIMITS = {"group": 5, "c2c": 4}
+OWNER_GROUP_REPLY_LIMIT = 50
+# 被动回复 60 分钟内有效，留一点余量
+PASSIVE_REPLY_SECONDS = 55 * 60
+# 机器人在群里的身份和权限缓存这么久；身份、权限变更事件会立刻更新
+BOT_STATE_TTL = 600
+BOT_STATE_ERROR_TTL = 300
+_EVERYONE_TAG = "<qqbot-at-everyone />"
 
 
 def _v2_parts(parts: list[tuple[str, str]]) -> tuple[str, list[tuple[str, str]]]:
@@ -237,6 +302,14 @@ class QQBotClient:
         self._bot_openid_lock = asyncio.Lock()
         self._reply_sequences: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._reply_sequence_lock = asyncio.Lock()
+        # 群 openid -> (取到的时间, bot_state 响应；None 表示查不到)
+        self._bot_states: dict[str, tuple[float, dict[str, Any] | None]] = {}
+        # 群 openid -> 哪天已经 @ 过全体（QQ 每群每天只给一次）
+        self._everyone_days: dict[str, str] = {}
+        # (群, 申请人) -> 最近一次入群申请的 ID
+        self.join_requests: OrderedDict[tuple[str, str], str] = OrderedDict()
+        # 用户 openid -> (对应的触发消息, 建议列表)：随下一条私聊文字发出
+        self._suggestions: dict[str, tuple[str, list[str]]] = {}
 
     async def access_token(self) -> str:
         async with self._token_lock:
@@ -297,7 +370,7 @@ class QQBotClient:
         return cfg
 
     async def recall_message(self, target: dict[str, str], message_id: str) -> None:
-        """Recall a message the bot sent to ``target`` (QQ only lets bots recall their own messages)."""
+        """Recall a message in ``target`` (others' messages only in groups where the bot is an admin)."""
         kind, target_id = target["kind"], target["id"]
         message_paths = {
             "group": f"/v2/groups/{target_id}/messages/{message_id}",
@@ -307,8 +380,8 @@ class QQBotClient:
         if kind not in message_paths:
             raise QQBotAPIError(f"不支持的消息目标类型: {kind}")
         result = await self.request("DELETE", message_paths[kind])
-        if result.get("err_code") or result.get("code"):
-            raise QQBotAPIError(f"撤回失败 {result.get('err_code') or result.get('code')}: {result.get('message')}")
+        if _error_code(result):
+            raise QQBotAPIError(f"撤回失败 {_error_code(result)}: {result.get('message')}", _error_code(result))
 
     async def send_message(self, target: dict[str, str], parts: list[tuple[str, str]], msg_id: str) -> str | None:
         """Send reply ``parts`` (see ``adapter.outgoing_parts``) as a passive reply to ``msg_id``."""
@@ -323,7 +396,8 @@ class QQBotClient:
         # 导入放这里：client.py 不依赖 adapter，测试里也能单独加载
         from app.adapters.qqbot.adapter import render_mentions
 
-        rendered = render_mentions(parts, kind, self._group_mention_style())
+        everyone = kind == "group" and ("mention", "all") in parts and await self.can_mention_everyone(target_id)
+        rendered = render_mentions(parts, kind, self._group_mention_style(), everyone=everyone)
 
         if kind == "channel":
             # Guild channels use the legacy message API rather than v2 rich media.
@@ -338,7 +412,8 @@ class QQBotClient:
         if not media_items:
             sequence = await self._reserve_reply_sequences(message_paths[kind], msg_id, 1)
             return self._message_id(await self._send_v2_text(
-                message_paths[kind], text, msg_id, sequence, plain_text=plain_text
+                message_paths[kind], text, msg_id, sequence, plain_text=plain_text,
+                suggestions=self.take_suggestions(target_id, msg_id) if kind == "c2c" else None,
             ))
 
         file_path = (
@@ -366,12 +441,117 @@ class QQBotClient:
                 {
                     "msg_type": 7,
                     "media": {"file_info": file_info},
-                    "msg_id": msg_id,
+                    **reply_reference(msg_id),
                     "msg_seq": sequence,
                 },
             ))
             sequence += 1
         return platform_id
+
+    async def send_card(self, target: dict[str, str], card: dict[str, str], msg_id: str) -> str | None:
+        """发一张图文卡片（标题、描述、链接、封面图）；只有群聊和单聊支持。"""
+        path = self._v2_message_path(target)
+        sequence = await self._reserve_reply_sequences(path, msg_id, 1)
+        return self._message_id(await self._send_v2_payload(path, {
+            "msg_type": 8,
+            "card": {"type": "tuwen", "content": card},
+            **reply_reference(msg_id),
+            "msg_seq": sequence,
+        }))
+
+    async def send_private_reply(self, group_openid: str, user_openid: str, text: str, msg_id: str) -> str | None:
+        """用群消息的 ID 私聊回复它的发送者；次数和群内回复共用，所以记在群的名额上。"""
+        group_path = self._v2_message_path({"kind": "group", "id": group_openid})
+        sequence = await self._reserve_reply_sequences(group_path, msg_id, 1)
+        return self._message_id(await self._send_v2_text(f"/v2/users/{user_openid}/messages", text, msg_id, sequence))
+
+    @staticmethod
+    def _v2_message_path(target: dict[str, str]) -> str:
+        paths = {"group": "/v2/groups/{}/messages", "c2c": "/v2/users/{}/messages"}
+        if target.get("kind") not in paths:
+            raise QQBotAPIError("频道不支持这种消息")
+        return paths[target["kind"]].format(target["id"])
+
+    # --- 自动建议（私聊消息下方的可点文字） ---
+
+    def set_suggestions(self, openid: str, msg_id: str, prompts: list[str]) -> None:
+        self._suggestions[openid] = (msg_id, prompts)
+
+    def take_suggestions(self, openid: str, msg_id: str) -> list[str] | None:
+        """取走给这条触发消息准备的建议；触发消息已经换了的作废。"""
+        held = self._suggestions.pop(openid, None)
+        return held[1] if held and held[0] == msg_id else None
+
+    # --- 群和用户资料 ---
+
+    async def bot_state(self, group_openid: str, *, refresh: bool = False) -> dict[str, Any] | None:
+        """机器人在群里的身份、权限和开关；接口没开通或出错时返回 None。"""
+        now = time.time()
+        held = self._bot_states.get(group_openid)
+        if held and not refresh and now - held[0] < (BOT_STATE_TTL if held[1] else BOT_STATE_ERROR_TTL):
+            return held[1]
+        try:
+            state: dict[str, Any] | None = await self.request("GET", f"/v2/groups/{group_openid}/bot_state")
+        except QQBotAPIError as exc:
+            logger.info("QQ Bot 查不到自己在群里的状态：group=%s %s", group_openid, exc.reason)
+            state = held[1] if held else None  # 事件里知道的那部分还能用
+        self._bot_states[group_openid] = (now, state)
+        return state
+
+    def cached_bot_state(self, group_openid: str) -> dict[str, Any]:
+        held = self._bot_states.get(group_openid)
+        return dict(held[1]) if held and held[1] else {}
+
+    def update_bot_state(self, group_openid: str, **changes: Any) -> None:
+        """记下变更事件带来的新状态；还没查到过完整状态的，下次用到时再查。"""
+        fetched_at, state = self._bot_states.get(group_openid) or (0.0, None)
+        self._bot_states[group_openid] = (fetched_at if state else 0.0, {**(state or {}), **changes})
+
+    def forget_bot_state(self, group_openid: str) -> None:
+        self._bot_states.pop(group_openid, None)
+
+    def update_bot_permissions(self, group_openid: str, changes: dict[str, bool]) -> None:
+        permissions = {**self._permissions(self.cached_bot_state(group_openid)), **changes}
+        self.update_bot_state(group_openid, admin_permissions=[
+            {"permission": name, "group_authorized": allowed} for name, allowed in permissions.items()
+        ])
+
+    @staticmethod
+    def _permissions(state: dict[str, Any]) -> dict[str, bool]:
+        return {
+            str(item.get("permission")): bool(item.get("group_authorized"))
+            for item in state.get("admin_permissions") or [] if isinstance(item, dict)
+        }
+
+    def permission(self, group_openid: str, name: str) -> bool | None:
+        """群主有没有授权这项（remove_member / recall_others_message / at_all_members）；不知道返回 None。"""
+        state = self.cached_bot_state(group_openid)
+        if not state.get("member_role"):
+            return None
+        if state.get("member_role") not in ("admin", "owner"):
+            return False
+        return self._permissions(state).get(name)
+
+    async def can_mention_everyone(self, group_openid: str) -> bool:
+        """这次能不能真的 @全体：明确有权限，且今天这个群还没用过；否则写成文字，不冒整条被拒的险。"""
+        if self._everyone_days.get(group_openid) == time.strftime("%Y-%m-%d"):
+            return False
+        await self.bot_state(group_openid)
+        return self.permission(group_openid, "at_all_members") is True
+
+    async def api(self, method: str, path: str, payload: dict[str, Any] | None = None, **query: Any) -> dict[str, Any]:
+        """资料和群管理接口：带查询参数，响应里有错误码就抛错。"""
+        values = {key: value for key, value in query.items() if value not in (None, "")}
+        result = await self.request(method, path + (f"?{urlencode(values)}" if values else ""), payload)
+        code = _error_code(result)
+        if code:
+            raise QQBotAPIError(f"QQ 接口报错 {code}: {result.get('message')}", code)
+        return result
+
+    def remember_join_request(self, group_openid: str, member_openid: str, request_id: str) -> None:
+        self.join_requests[(group_openid, member_openid)] = request_id
+        while len(self.join_requests) > 512:
+            self.join_requests.popitem(last=False)
 
     async def _upload_payload(self, media_kind: str, url: str) -> dict[str, Any]:
         payload: dict[str, Any] = {"file_type": _MEDIA_FILE_TYPES[media_kind], "srv_send_msg": False}
@@ -411,6 +591,7 @@ class QQBotClient:
         msg_seq: int,
         index: int,
         stream_msg_id: str | None = None,
+        suggestions: list[str] | None = None,
     ) -> dict[str, Any]:
         """One frame of a C2C stream message (replace mode: ``content`` is the full text so far).
 
@@ -422,13 +603,14 @@ class QQBotClient:
             "input_state": state,
             "content_type": "markdown",
             "content_raw": content,
-            "event_id": msg_id,
-            "msg_id": msg_id,
+            **(reply_reference(msg_id) if msg_id.startswith(EVENT_PREFIX) else {"event_id": msg_id, "msg_id": msg_id}),
             "msg_seq": msg_seq,
             "index": index,
         }
         if stream_msg_id:
             payload["stream_msg_id"] = stream_msg_id
+        if suggestions:
+            payload["suggest_prompt"] = [{"text": text} for text in suggestions]
         return await self._send_v2_payload(f"/v2/users/{openid}/stream_messages", payload)
 
     def replies_left(self, target: dict[str, str], msg_id: str) -> int | None:
@@ -437,8 +619,19 @@ class QQBotClient:
         template = paths.get(target.get("kind", ""))
         if template is None:
             return None
+        if not msg_id:
+            return None  # 主动消息不占回复名额
         used = self._reply_sequences.get((template.format(target["id"]), msg_id), 1) - 1
-        return max(0, PASSIVE_REPLY_LIMIT - used)
+        return max(0, self.reply_limit(target) - used)
+
+    def reply_limit(self, target: dict[str, str]) -> int:
+        """这个群 / 私聊里一条消息最多回几条。"""
+        kind = target.get("kind", "")
+        if kind == "group":
+            owned = {str(item).strip() for item in self.config().get("owner_groups") or []}
+            if "*" in owned or target.get("id") in owned:
+                return OWNER_GROUP_REPLY_LIMIT
+        return PASSIVE_REPLY_LIMITS.get(kind, 5)
 
     async def _reserve_reply_sequences(self, path: str, msg_id: str, count: int) -> int:
         """Reserve unique msg_seq values across separate replies to one QQ message."""
@@ -462,13 +655,13 @@ class QQBotClient:
         if self._markdown_enabled() and _looks_like_markdown(text):
             try:
                 return await self.request("POST", path, {
-                    "markdown": {"content": text}, "msg_id": msg_id,
+                    "markdown": {"content": text}, **reply_reference(msg_id),
                 })
             except QQBotAPIError as exc:
                 if not self._can_fallback_markdown(exc):
                     raise
                 logger.warning("QQ Bot Markdown 被拒绝，降级为纯文本：%s", exc)
-        return await self.request("POST", path, {"content": text, "msg_id": msg_id})
+        return await self.request("POST", path, {"content": text, **reply_reference(msg_id)})
 
     async def _send_v2_text(
         self,
@@ -477,28 +670,34 @@ class QQBotClient:
         msg_id: str,
         msg_seq: int,
         plain_text: str | None = None,
+        suggestions: list[str] | None = None,
     ) -> dict[str, Any]:
-        """``plain_text`` 是同一条消息不带 @ 标记的写法；两者不同说明有 @，必须走 Markdown 才能渲染。"""
+        """``plain_text`` 是同一条消息不带 @ 标记的写法；两者不同说明有 @，必须走 Markdown 才能渲染。
+
+        只有 @全体 的标记在纯文本里也能渲染，Markdown 关着时照样能用。
+        """
         plain_text = text if plain_text is None else plain_text
         has_mention_tag = plain_text != text
+        everyone = _EVERYONE_TAG in text and has_mention_tag
+        common: dict[str, Any] = {**reply_reference(msg_id), "msg_seq": msg_seq}
+        if suggestions:
+            common["suggest_prompt"] = [{"text": item} for item in suggestions]
+        rich: dict[str, Any] | None = None
         if self._markdown_enabled() and (has_mention_tag or _looks_like_markdown(text)):
+            rich = {"msg_type": 2, "markdown": {"content": text}, **common}
+        elif everyone:
+            rich = {"msg_type": 0, "content": text, **common}
+        if rich is not None:
             try:
-                return await self._send_v2_payload(path, {
-                    "msg_type": 2,
-                    "markdown": {"content": text},
-                    "msg_id": msg_id,
-                    "msg_seq": msg_seq,
-                })
+                result = await self._send_v2_payload(path, rich)
+                if everyone:
+                    self._everyone_days[path.split("/")[3]] = time.strftime("%Y-%m-%d")
+                return result
             except QQBotAPIError as exc:
                 if not self._can_fallback_markdown(exc):
                     raise
-                logger.warning("QQ Bot Markdown 被拒绝，降级为纯文本：%s", exc)
-        return await self._send_v2_payload(path, {
-            "content": plain_text,
-            "msg_type": 0,
-            "msg_id": msg_id,
-            "msg_seq": msg_seq,
-        })
+                logger.warning("QQ Bot %s 被拒绝，降级为纯文本：%s", "@全体" if everyone else "Markdown", exc)
+        return await self._send_v2_payload(path, {"content": plain_text, "msg_type": 0, **common})
 
     @staticmethod
     def _can_fallback_markdown(exc: QQBotAPIError) -> bool:
@@ -508,7 +707,10 @@ class QQBotClient:
     async def _send_v2_payload(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         result = await self.request("POST", path, payload)
         if result.get("err_code"):
-            raise QQBotAPIError(f"发送失败 {result.get('err_code')}: {result.get('message')} trace={result.get('trace_id')}")
+            raise QQBotAPIError(
+                f"发送失败 {result.get('err_code')}: {result.get('message')} trace={result.get('trace_id')}",
+                _error_code(result),
+            )
         return result
 
     @staticmethod
@@ -524,9 +726,14 @@ class QQBotClient:
                     return json.loads(response.read().decode() or "{}")
             except HTTPError as exc:
                 detail = exc.read().decode(errors="replace").strip()
+                try:
+                    code = _error_code(json.loads(detail))
+                except ValueError:
+                    code = 0
                 raise QQBotAPIError(
                     f"QQ Bot HTTP {method} {url} 失败: HTTP {exc.code} {exc.reason}; "
-                    f"response={detail[:1000] or '<empty>'}"
+                    f"response={detail[:1000] or '<empty>'}",
+                    code,
                 ) from exc
             except Exception as exc:
                 raise QQBotAPIError(f"QQ Bot HTTP {method} {url} 失败: {exc}") from exc

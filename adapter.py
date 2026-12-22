@@ -8,6 +8,7 @@ from collections import OrderedDict
 from typing import Any
 
 from app.adapters.base.adapter import BasePlatformAdapter
+from app.logger import setup_logger
 from app.message import (
     ExtensionSegment,
     Face,
@@ -24,6 +25,8 @@ from app.message import (
     Voice,
     segment_registry,
 )
+
+logger = setup_logger(__name__)
 
 # QQ rich media the v2 API can upload; anything else is sent as text.
 MEDIA_KINDS = {Image: "image", Video: "video", Voice: "voice"}
@@ -109,21 +112,23 @@ def mention_names(platform_data: dict) -> dict[str, str]:
         if not isinstance(item, dict):
             continue
         openid = item.get("member_openid") or item.get("user_openid") or item.get("openid") or item.get("id")
-        name = item.get("nickname") or item.get("username") or item.get("member_name")
+        name = item.get("member_nickname") or item.get("nickname") or item.get("username") or item.get("member_name")
         if openid and name:
             names[str(openid)] = str(name)
             remember_name(str(openid), str(name))
     return names
 
 
-def render_mention(target: str, kind: str, group_style: str = "text") -> str:
+def render_mention(target: str, kind: str, group_style: str = "text", everyone: bool = False) -> str:
     """How a ``("mention", openid)`` part is written for a target kind; private chats have no mentions.
 
     群里的 ``<qqbot-at-user id="…" />`` 只在 Markdown 消息（msg_type 2）里渲染成 @，
     纯文本消息里会原样显示，所以发纯文本时用 ``group_style="text"`` 写「@昵称」。
     """
     if target == Mention.ALL:
-        # @全体需要额外权限，被拒会整条发不出去；只写成文字
+        # 真的 @全体 要群主授权、每群每天一次（client.can_mention_everyone），不行就只写成文字
+        if everyone and kind == "group":
+            return "<qqbot-at-everyone />"
         return "@全体成员" if kind != "c2c" else ""
     if kind == "group":
         if group_style == "tag":
@@ -134,13 +139,15 @@ def render_mention(target: str, kind: str, group_style: str = "text") -> str:
     return ""
 
 
-def render_mentions(parts: list[tuple[str, str]], kind: str, group_style: str = "text") -> list[tuple[str, str]]:
+def render_mentions(
+    parts: list[tuple[str, str]], kind: str, group_style: str = "text", *, everyone: bool = False,
+) -> list[tuple[str, str]]:
     rendered: list[tuple[str, str]] = []
     for index, (part, value) in enumerate(parts):
         if part != "mention":
             rendered.append((part, value))
             continue
-        text = render_mention(value, kind, group_style)
+        text = render_mention(value, kind, group_style, everyone)
         following = parts[index + 1][1] if index + 1 < len(parts) else ""
         # 文字 @ 和后面的话之间留个空格，不然「@阿霜你好」昵称和正文粘在一起
         if text.startswith("@") and following and not following[:1].isspace():
@@ -238,7 +245,43 @@ class QQBotAdapter(BasePlatformAdapter):
     # stream messages (groups and channels still get whole messages).
     supports_streaming_output = True
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._register_platform_tools()
+
+    @staticmethod
+    def _register_platform_tools() -> None:
+        try:
+            from app.adapters.qqbot.tools import TOOL_CLASSES
+            from app.tools.registry import tool_registry
+
+            for tool_class in TOOL_CLASSES:
+                tool_registry.register_tool_class(tool_class)
+        except Exception as exc:
+            logger.warning("QQ Bot 专属工具注册失败: %s", exc)
+
+    def get_platform_tools(self, session_ctx: Any) -> list[str]:
+        """群管理只在机器人是群管理员（或查不到身份）时给；频道没有这些接口。"""
+        from app.adapters.qqbot.client import qqbot_clients
+        from app.adapters.qqbot.routing import session_target
+
+        target = session_target(session_ctx) or {}
+        if target.get("kind") == "c2c":
+            return ["qq_send_card", "qq_suggest_replies"]
+        if target.get("kind") != "group":
+            return []
+        names = ["qq_group_info", "qq_send_card", "qq_private_reply"]
+        account_id = getattr(getattr(session_ctx, "conversation", None), "account_id", "default")
+        role = qqbot_clients.get(account_id).cached_bot_state(target["id"]).get("member_role")
+        if role != "member":
+            names.append("qq_group_manage")
+        return names
+
     def from_platform_format(self, platform_data: Any) -> MessageChain:
+        if isinstance(platform_data, dict) and isinstance(platform_data.get("notice"), dict):
+            from app.message import Notice
+
+            return MessageChain([Notice(**platform_data["notice"])])
         if isinstance(platform_data, dict):
             content = str(platform_data.get("content") or "")
             attachments = platform_data.get("attachments") or []
@@ -279,6 +322,6 @@ class QQBotAdapter(BasePlatformAdapter):
 
     def get_platform_prompts(self, session_ctx: Any) -> str:
         return (
-            "当前通过 QQ 机器人开放平台回复。支持 Markdown；群聊消息必须回复触发消息，每条触发消息最多回 5 条（超出的发不出去），要说的多就合成几条、别拆成很多短句；支持通过 URL 发送图片、MP4 视频和 SILK 语音，普通文件会降级为链接。"
-            "群里要 @ 某人时写 [at,id=对方的 id]（就是消息里的长 ID），不能 @全体；私聊里不用 @。"
+            "当前通过 QQ 机器人开放平台回复。支持 Markdown；每条触发消息能回的条数有限（群聊一般 5 条，私聊 4 条，超出的发不出去），要说的多就合成几条、别拆成很多短句；支持通过 URL 发送图片、MP4 视频和 SILK 语音，普通文件会降级为链接。"
+            "群里要 @ 某人时写 [at,id=对方的 id]（就是消息里的长 ID）；真有要通知所有人的事才写 [at,id=all]，每群每天只能一次，没有权限时只显示成文字。私聊里不用 @。"
         )

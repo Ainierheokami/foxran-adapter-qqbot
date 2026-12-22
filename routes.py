@@ -64,6 +64,8 @@ async def put_accounts(request: Request, _: bool = Depends(require_auth)):
         transport = str(account.get("transport") or "websocket")
         if transport not in {"websocket", "webhook", "both"}:
             raise HTTPException(status_code=400, detail=f"不支持的 transport: {transport}")
+        groups = account.get("owner_groups")
+        account["owner_groups"] = [str(item).strip() for item in groups if str(item).strip()] if isinstance(groups, list) else []
         account["intents"] = int(account.get("intents") or 0)
         account["shards"] = max(1, int(account.get("shards") or 1))
         cleaned.append(account)

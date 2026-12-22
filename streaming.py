@@ -40,6 +40,8 @@ logger = setup_logger(__name__)
 
 STATE_GENERATING = 1
 STATE_DONE = 10
+# 正文发完、带自动建议收尾（发了建议就不能再发 DONE）
+STATE_COMPLETE = 20
 MIN_INTERVAL_MS = 300
 # A draft the model never closes is finished with what it shows after this long.
 DRAFT_TIMEOUT_SECONDS = 180.0
@@ -317,7 +319,9 @@ class C2CStreamDraft:
         if not self.opened and (self.abandoned or not text):
             return
         try:
-            await self._frame(text or self.sent, STATE_DONE)
+            suggestions = None if self.abandoned else self.client.take_suggestions(self.openid, self.msg_id)
+            if not (suggestions and await self._finish_with_suggestions(text or self.sent, suggestions)):
+                await self._frame(text or self.sent, STATE_DONE)
             self.done_text = text or self.sent
         except QQBotAPIError as exc:
             self._on_failure(exc)
@@ -326,6 +330,17 @@ class C2CStreamDraft:
                     await self._frame(self.sent, STATE_DONE)
                 except QQBotAPIError:
                     pass
+
+    async def _finish_with_suggestions(self, text: str, suggestions: list[str]) -> bool:
+        """带自动建议的收尾：正文发完后不能发 DONE，改发带建议的 COMPLETE。没发成返回 False，照常收尾。"""
+        if not self.opened or text != self.sent:
+            await self._frame(text, STATE_GENERATING)
+        try:
+            await self._frame(text, STATE_COMPLETE, suggestions)
+        except QQBotAPIError as exc:
+            logger.warning("QQ Bot 自动建议没发出去，正文照常收尾：%s", exc)
+            return False
+        return True
 
     def _on_failure(self, exc: QQBotAPIError) -> None:
         self.failed = True
@@ -338,7 +353,7 @@ class C2CStreamDraft:
         else:
             logger.warning("QQ Bot 流式分片发送失败：%s", exc)
 
-    async def _frame(self, text: str, state: int) -> None:
+    async def _frame(self, text: str, state: int, suggestions: list[str] | None = None) -> None:
         if self.msg_seq is None:
             self.msg_seq = await self.client.reserve_c2c_sequence(self.openid, self.msg_id)
         index = self.index
@@ -351,6 +366,7 @@ class C2CStreamDraft:
             msg_seq=self.msg_seq,
             index=index,
             stream_msg_id=self.stream_msg_id,
+            **({"suggestions": suggestions} if suggestions else {}),
         )
         if not self.stream_msg_id:
             self.stream_msg_id = str(result.get("id") or "") or None
