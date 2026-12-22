@@ -18,6 +18,10 @@ logger = setup_logger(__name__)
 GROUP_MEMBER_EVENT = 1 << 24
 # 网关关闭码：intents 无效 / 没有权限
 _INTENT_CLOSE_CODES = {4013, 4014}
+# 只有这两种断开能接着恢复会话，其余 4xxx 都要重新鉴权（官方关闭码表）
+_RESUMABLE_CLOSE_CODES = {4008, 4009}
+HELLO_TIMEOUT_SECONDS = 30.0
+MIN_RECONNECT_DELAY = 2.0
 
 
 class QQBotGateway:
@@ -33,6 +37,8 @@ class QQBotGateway:
         # 开放平台没授权群成员事件时去掉它再连，直到重新启动网关
         self._member_events_refused = False
         self._identified_with_member_events = False
+        self._was_ready = False
+        self._ack_pending = False
 
     def _intents(self, cfg: dict[str, Any]) -> int:
         intents = int(cfg.get("intents") or 0)
@@ -77,22 +83,31 @@ class QQBotGateway:
         logger.info("QQ Bot 网关已停止：account=%s", self.account_id)
 
     async def _run(self) -> None:
-        delay = 2.0
+        delay = MIN_RECONNECT_DELAY
         while not self._stop.is_set():
+            self._was_ready = False
             try:
                 await self._connect()
-                delay = 2.0
+                delay = MIN_RECONNECT_DELAY
             except asyncio.CancelledError:
                 return
             except Exception as exc:
-                if getattr(getattr(exc, "rcvd", None), "code", None) in _INTENT_CLOSE_CODES:
-                    self._refused(str(exc))
+                self._note_close_code(getattr(getattr(exc, "rcvd", None), "code", None), str(exc))
+                if self._was_ready:
+                    delay = MIN_RECONNECT_DELAY  # 连上过再断的，不接着上次的等待时间翻倍
                 self.state = "retrying"
                 self.last_error = str(exc)
                 logger.warning("QQ Bot 网关连接已断开：account=%s error=%s；%.1f 秒后重试", self.account_id, exc, delay)
             await asyncio.sleep(delay)
             cfg = qqbot_config.get_account(self.account_id)
             delay = min(delay * 2, float(cfg.get("reconnect_max_delay") or 30))
+
+    def _note_close_code(self, code: int | None, reason: str) -> None:
+        if code in _INTENT_CLOSE_CODES:
+            self._refused(reason)
+        elif code is not None and 4000 <= code < 5000 and code not in _RESUMABLE_CLOSE_CODES:
+            self._session_id = None
+            self._seq = None
 
     async def _connect(self) -> None:
         self.state = "connecting"
@@ -103,7 +118,7 @@ class QQBotGateway:
             self.state = "connected"
             self.last_error = ""
             logger.info("QQ Bot Gateway WebSocket 已连接：account=%s", self.account_id)
-            hello = json.loads(await ws.recv())
+            hello = json.loads(await asyncio.wait_for(ws.recv(), HELLO_TIMEOUT_SECONDS))
             interval = float(hello["d"]["heartbeat_interval"]) / 1000
             token = f"QQBot {await self.client.access_token()}"
             cfg = qqbot_config.get_account(self.account_id)
@@ -114,12 +129,17 @@ class QQBotGateway:
                 intents = self._intents(cfg)
                 logger.info("QQ Bot 正在鉴权 Gateway：intents=%s", intents)
                 await ws.send(json.dumps({"op": 2, "d": {"token": token, "intents": intents, "shard": [0, max(1, int(cfg.get("shards") or 1))], "properties": {"$os": "windows", "$browser": "foxran", "$device": "foxran"}}}))
+            self._ack_pending = False
             heartbeat = asyncio.create_task(self._heartbeat(ws, interval))
             try:
                 async for raw in ws:
                     payload = json.loads(raw)
                     if payload.get("s") is not None:
                         self._seq = int(payload["s"])
+                    if payload.get("op") == 11:
+                        self._ack_pending = False
+                    if payload.get("t") in ("READY", "RESUMED"):
+                        self._was_ready = True
                     if payload.get("t") == "READY":
                         self._session_id = payload.get("d", {}).get("session_id")
                         logger.info("QQ Bot Gateway 鉴权成功，已就绪：account=%s session=%s", self.account_id, self._session_id)
@@ -142,7 +162,7 @@ class QQBotGateway:
                         return
             finally:
                 heartbeat.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+                with contextlib.suppress(asyncio.CancelledError, websockets.ConnectionClosed):
                     await heartbeat
                 if not self._stop.is_set():
                     self.state = "retrying"
@@ -151,6 +171,12 @@ class QQBotGateway:
     async def _heartbeat(self, ws: Any, interval: float) -> None:
         while True:
             await asyncio.sleep(interval)
+            if self._ack_pending:
+                # 上次心跳没有回应：连接多半已经断了，只是本机还不知道；主动断开去重连
+                logger.warning("QQ Bot Gateway 心跳没有回应，断开重连：account=%s", self.account_id)
+                await ws.close(code=1011)
+                return
+            self._ack_pending = True
             await ws.send(json.dumps({"op": 1, "d": self._seq}))
 
 

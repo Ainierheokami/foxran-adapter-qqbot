@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import re
 from typing import Any, Literal, Optional
 
 from pydantic import ConfigDict, Field
@@ -20,6 +21,8 @@ from app.tools.base import BaseTool, ToolInputSchema, ToolResult, ToolType
 logger = setup_logger(__name__)
 
 MAX_MEMBERS = 20
+# ID 会拼进接口路径，只收 QQ 的 openid 写法
+_OPENID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 MAX_MUTE_SECONDS = 30 * 86400
 _BEIJING = timezone(timedelta(hours=8))
 
@@ -80,6 +83,8 @@ class GroupInfoTool(_QQTool):
         user_id = user_id.strip()
         if what in ("member", "user") and not user_id:
             return self._fail("请填对方的 user_id。")
+        if user_id and not _OPENID.fullmatch(user_id):
+            return self._fail("user_id 不对，要照抄消息里的长 ID。")
         if what == "me":
             state = await client.bot_state(target["id"], refresh=True)
             return self._ok(_dump(state)) if state else self._fail("QQ 没有返回机器人在这个群里的状态（可能没开通该接口）。")
@@ -129,6 +134,8 @@ class GroupManageTool(_QQTool):
         members = list(dict.fromkeys(str(item).strip() for item in user_ids or [] if str(item).strip()))
         if not members or len(members) > MAX_MEMBERS:
             return self._fail(f"user_ids 要填 1 到 {MAX_MEMBERS} 个。")
+        if not all(_OPENID.fullmatch(member) for member in members):
+            return self._fail("user_ids 不对，要照抄消息里的长 ID。")
         if not reason.strip():
             return self._fail("请写明 reason。")
         group = target["id"]

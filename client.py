@@ -302,6 +302,7 @@ class QQBotClient:
         self._token_lock = asyncio.Lock()
         self._bot_openid = ""
         self._bot_openid_lock = asyncio.Lock()
+        self._bot_state_lookups: dict[str, asyncio.Task] = {}
         self._reply_sequences: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._reply_sequence_lock = asyncio.Lock()
         # 群 openid -> (取到的时间, bot_state 响应；None 表示查不到)
@@ -499,6 +500,17 @@ class QQBotClient:
             state = held[1] if held else None  # 事件里知道的那部分还能用
         self._bot_states[group_openid] = (now, state)
         return state
+
+    def refresh_bot_state(self, group_openid: str) -> None:
+        """后台查一次机器人在群里的状态，不等结果；正在查或刚查失败的不重复查。"""
+        if group_openid in self._bot_state_lookups:
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(self.bot_state(group_openid))
+        except RuntimeError:
+            return
+        self._bot_state_lookups[group_openid] = task
+        task.add_done_callback(lambda _: self._bot_state_lookups.pop(group_openid, None))
 
     def cached_bot_state(self, group_openid: str) -> dict[str, Any]:
         held = self._bot_states.get(group_openid)

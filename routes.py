@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+import json
 import re
+import time
 from typing import Any
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.adapters.qqbot.config import qqbot_config
@@ -14,12 +17,42 @@ from app.api.endpoints.auth import require_auth
 router = APIRouter()
 
 
-def validation_signature(secret: str, event_ts: str, plain_token: str) -> str:
-    """Implement the official seed expansion and Ed25519 callback signature."""
+WEBHOOK_PATH = "/qqbot/webhook"
+MAX_WEBHOOK_BYTES = 1024 * 1024
+# 签名时间和本机时间最多差这么久，超过的当作重放
+MAX_SIGNATURE_AGE_SECONDS = 600
+
+
+def _signing_key(secret: str) -> Ed25519PrivateKey:
     seed = secret.encode("utf-8")
     while len(seed) < 32:
         seed += seed
-    return Ed25519PrivateKey.from_private_bytes(seed[:32]).sign((event_ts + plain_token).encode()).hex()
+    return Ed25519PrivateKey.from_private_bytes(seed[:32])
+
+
+def validation_signature(secret: str, event_ts: str, plain_token: str) -> str:
+    """Implement the official seed expansion and Ed25519 callback signature."""
+    return _signing_key(secret).sign((event_ts + plain_token).encode()).hex()
+
+
+def signature_valid(secret: str, timestamp: str, body: bytes, signature: str) -> bool:
+    """回调是不是 QQ 发的：用 Bot Secret 推出的公钥验「时间戳 + 请求体」的签名。"""
+    try:
+        if not secret or abs(time.time() - int(timestamp)) > MAX_SIGNATURE_AGE_SECONDS:
+            return False
+        _signing_key(secret).public_key().verify(bytes.fromhex(signature), timestamp.encode() + body)
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
+async def _limited_body(request: Request) -> bytes:
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_WEBHOOK_BYTES:
+            raise HTTPException(status_code=413, detail="payload too large")
+    return body
 
 
 def _public_account(account: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
@@ -97,18 +130,27 @@ async def _qqbot_webhook(request: Request, account_id: str):
     received_app_id = request.headers.get("X-Bot-Appid", "")
     if configured_app_id and received_app_id and received_app_id != configured_app_id:
         raise HTTPException(status_code=401, detail="unexpected bot app id")
-    payload = await request.json()
-    if not isinstance(payload, dict):
+    raw = await _limited_body(request)
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict) or not isinstance(payload.get("d") or {}, dict):
         raise HTTPException(status_code=400, detail="invalid QQ Bot payload")
     data, op = payload.get("d") or {}, payload.get("op")
+    secret = str(cfg.get("app_secret") or "")
     if op == 13:
-        secret = str(cfg.get("app_secret") or "")
         if not secret:
             raise HTTPException(status_code=500, detail="missing QQ Bot app_secret")
         plain_token, event_ts = str(data.get("plain_token") or ""), str(data.get("event_ts") or "")
-        if not plain_token or not event_ts:
+        # 这里会替对方签名：只签官方格式的随机串，免得被拿来给伪造的事件签名
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", plain_token) or not re.fullmatch(r"[0-9]{1,20}", event_ts):
             raise HTTPException(status_code=400, detail="invalid callback validation payload")
         return {"plain_token": plain_token, "signature": validation_signature(secret, event_ts, plain_token)}
+    if not signature_valid(
+        secret, request.headers.get("X-Signature-Timestamp", ""), raw, request.headers.get("X-Signature-Ed25519", ""),
+    ):
+        raise HTTPException(status_code=401, detail="invalid signature")
     if op == 0:
         await dispatch_event(
             str(payload.get("t") or ""), data, payload.get("id"),
@@ -118,12 +160,12 @@ async def _qqbot_webhook(request: Request, account_id: str):
     return {"op": 12, "d": {}}
 
 
-@router.post("/qqbot/webhook")
+@router.post(WEBHOOK_PATH)
 async def qqbot_webhook(request: Request):
     """Backwards-compatible webhook for the default account."""
     return await _qqbot_webhook(request, "default")
 
 
-@router.post("/qqbot/webhook/{account_id}")
+@router.post(WEBHOOK_PATH + "/{account_id}")
 async def qqbot_webhook_account(request: Request, account_id: str):
     return await _qqbot_webhook(request, account_id)

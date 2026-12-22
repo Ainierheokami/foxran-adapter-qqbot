@@ -360,7 +360,10 @@ class QQBotOutboundPort:
         if quiet_seconds <= PASSIVE_REPLY_SECONDS:
             return True
         client = qqbot_clients.get(account_from_session_id(session_id))
-        return proactive_allowed(client, target) is True
+        allowed = proactive_allowed(client, target)
+        if allowed is None:
+            client.refresh_bot_state(target["id"])  # 刚重启还没查过：后台查一下，下次就知道了
+        return allowed is True
 
     async def send_action(self, account_id: str, action: str, params: dict[str, Any], echo: Optional[str] = None) -> bool:
         logger.warning("QQ Bot 不支持平台动作: %s", action)
