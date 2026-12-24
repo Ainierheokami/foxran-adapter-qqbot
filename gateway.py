@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 import websockets
+from websockets.asyncio.client import ClientConnection
 
 from app.adapters.qqbot.client import QQBotClient, qqbot_clients
 from app.adapters.qqbot.config import qqbot_config
@@ -22,6 +23,25 @@ _INTENT_CLOSE_CODES = {4013, 4014}
 _RESUMABLE_CLOSE_CODES = {4008, 4009}
 HELLO_TIMEOUT_SECONDS = 30.0
 MIN_RECONNECT_DELAY = 2.0
+
+
+class _GatewayConnection(ClientConnection):
+    """代理在 TLS 握手完成前就断开时，websockets 会去收尾一个还没建好的连接并抛 AttributeError（到 17.4 仍是这样）。"""
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if hasattr(self, "recv_messages"):
+            super().connection_lost(exc)
+        else:
+            self.set_connection_exc(exc)
+
+
+def _describe(exc: Exception) -> str:
+    """断线原因；网络异常常常没有文字，只写出来是空的，补上类型。"""
+    text = str(exc).strip()
+    name = type(exc).__name__
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+        return f"{name}: {text or '连接被对方或代理断开'}（检查网络和代理节点）"
+    return text or name
 
 
 class QQBotGateway:
@@ -96,8 +116,8 @@ class QQBotGateway:
                 if self._was_ready:
                     delay = MIN_RECONNECT_DELAY  # 连上过再断的，不接着上次的等待时间翻倍
                 self.state = "retrying"
-                self.last_error = str(exc)
-                logger.warning("QQ Bot 网关连接已断开：account=%s error=%s；%.1f 秒后重试", self.account_id, exc, delay)
+                self.last_error = _describe(exc)
+                logger.warning("QQ Bot 网关连接已断开：account=%s error=%s；%.1f 秒后重试", self.account_id, self.last_error, delay)
             await asyncio.sleep(delay)
             cfg = qqbot_config.get_account(self.account_id)
             delay = min(delay * 2, float(cfg.get("reconnect_max_delay") or 30))
@@ -114,7 +134,7 @@ class QQBotGateway:
         logger.info("QQ Bot 正在获取 Gateway 地址：account=%s", self.account_id)
         url = await self.client.gateway_url()
         logger.info("QQ Bot 正在连接 Gateway：account=%s url=%s", self.account_id, url)
-        async with websockets.connect(url, ping_interval=None) as ws:
+        async with websockets.connect(url, ping_interval=None, create_connection=_GatewayConnection) as ws:
             self.state = "connected"
             self.last_error = ""
             logger.info("QQ Bot Gateway WebSocket 已连接：account=%s", self.account_id)

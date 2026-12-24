@@ -157,3 +157,39 @@ async def test_unknown_group_switch_is_looked_up_in_the_background(monkeypatch):
     assert not port.can_send_unprompted("qqbot:group:G", 7200)
     await asyncio.sleep(0.01)
     assert port.can_send_unprompted("qqbot:group:G", 7200) and asked == ["/v2/groups/G/bot_state"]
+
+
+async def test_connection_dropped_before_handshake_is_quiet_and_explained():
+    """代理接受了连接、握手前就断开：不冒库里的 AttributeError，日志说得出原因。
+
+    库里的错只在 Python 3.11+ 出现，低版本上这条只检查原因文字。
+    """
+    import asyncio
+
+    import pytest
+    import websockets
+    from app.adapters.qqbot import gateway
+
+    async def drop(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        await writer.drain()
+        await reader.read(65536)
+        writer.close()
+
+    leaked = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, context: leaked.append(context))
+    server = await asyncio.start_server(drop, "127.0.0.1", 0)
+    proxy = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    try:
+        with pytest.raises(OSError) as caught:
+            async with websockets.connect(
+                "wss://gateway.example/ws", proxy=proxy, create_connection=gateway._GatewayConnection
+            ):
+                pass
+        await asyncio.sleep(0.05)
+    finally:
+        server.close()
+    assert not leaked
+    assert type(caught.value).__name__ in gateway._describe(caught.value)
+    assert gateway._describe(ConnectionResetError()).startswith("ConnectionResetError")
